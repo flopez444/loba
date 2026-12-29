@@ -753,10 +753,11 @@ function update(dt){
   // player movement (frozen while talking)
   var mx = 0, my = 0;
   if (!dialogue){
-    // Discrete digital input only: each direction is fully on or fully
-    // off, from a keyboard key or a held D-pad button — never a drag
-    // position or an analog amount. Two held directions combine into a
-    // diagonal; opposing directions cancel, like a real D-pad.
+    // Touch input comes from the floating thumbstick, which only ever
+    // sets ONE direction at a time (its angle collapsed to the dominant
+    // axis — 4-way, never diagonal, with a centre dead zone). Keyboard
+    // input is unchanged: two held keys can still combine, and opposing
+    // keys cancel.
     if (keys['ArrowLeft'] || keys['KeyA'] || touchKeys['ArrowLeft']) mx -= 1;
     if (keys['ArrowRight'] || keys['KeyD'] || touchKeys['ArrowRight']) mx += 1;
     if (keys['ArrowUp'] || keys['KeyW'] || touchKeys['ArrowUp']) my -= 1;
@@ -1664,11 +1665,11 @@ function loop(ts){
   render();
 }
 
-// ---------- Input: Control Standard ----------
-// D-pad + A (talk / punch) + B (cancel only). OPTIONS alone opens the
-// menu. Keyboard: arrows move, Z / Enter / Space = A, X = B, Esc =
-// OPTIONS, Shift = dash — captured at document level so a clicked
-// button never swallows the keys.
+// ---------- Input: Castline/Retro package ----------
+// Floating thumbstick (4-way) + A (talk / punch) + B (cancel only).
+// OPTIONS alone opens the menu. Keyboard: arrows move, Z / Enter /
+// Space = A, X = B, Esc = OPTIONS, Shift = dash — captured at document
+// level so a clicked button never swallows the keys.
 var keys = {};
 var KEY_FALLBACK = {
   'w':'KeyW', 'a':'KeyA', 's':'KeyS', 'd':'KeyD',
@@ -1703,55 +1704,98 @@ document.addEventListener('keyup', onKeyUp, true);
 function clearAllInput(){
   for (var k in keys) keys[k] = false;
   for (var t in touchKeys) touchKeys[t] = false;
-  var act = document.querySelectorAll('.dpad button.active');
-  for (var i = 0; i < act.length; i++){ act[i].classList.remove('active'); act[i].setAttribute('aria-pressed', 'false'); }
+  resetStick();
+  var act = document.querySelectorAll('.ab-cluster button.active');
+  for (var i = 0; i < act.length; i++){ act[i].classList.remove('active'); }
 }
 window.addEventListener('blur', clearAllInput);
 canvas.addEventListener('pointerdown', function(){ ensureAudio(); focusGame(); });
 
-// ---------- True D-pad input: discrete digital, nothing analog ----------
-// Held touch directions live in their own map, separate from keyboard
-// keys, so releasing a button never cancels a key (or the other way
-// round) that is holding the same direction. Each button tracks ONE
-// pointer: press = that direction on, release of that same pointer =
-// off. There is deliberately NO pointermove handler anywhere — sliding
-// a thumb across the pad changes nothing, there is no floating origin,
-// no angle, no magnitude and no dead zone. A diagonal happens only when
-// two direction buttons are genuinely held at once (multi-touch, or a
-// second finger), and update() combines the two held directions.
+// ---------- Floating thumbstick input (Castline/Retro package) ----------
+// Touch directions live in their own map, separate from keyboard keys,
+// so releasing the stick never cancels a key holding the same
+// direction. The stick tracks ONE pointer: touch down anywhere in the
+// stick zone and the base sits under that thumb; the knob follows the
+// thumb, clamped to the stick radius; on release the knob springs back
+// to centre and every touch direction clears, so movement stops.
+// Movement is 4-way like the MZ games: past a small centre dead zone,
+// the stick's angle collapses to its dominant axis — horizontal beats
+// vertical only when |dx| is the larger push — so exactly one of the
+// four directions is ever on at a time, never a diagonal.
 var touchKeys = {};
-function bindHold(elm, code){
-  var heldPointer = null;
-  function on(e){
-    if (heldPointer !== null) return;
-    e.preventDefault();
-    ensureAudio();
-    heldPointer = e.pointerId;
-    touchKeys[code] = true;
-    elm.classList.add('active');
-    elm.setAttribute('aria-pressed', 'true');
-    // Capture keeps this pointer's release aimed at this button, so the
-    // direction stops the moment the finger lifts — wherever it lifts.
-    if (elm.setPointerCapture) { try { elm.setPointerCapture(e.pointerId); } catch(err){} }
-  }
-  function off(e){
-    if (e && e.pointerId !== undefined && heldPointer !== null && e.pointerId !== heldPointer) return;
-    heldPointer = null;
-    touchKeys[code] = false;
-    elm.classList.remove('active');
-    elm.setAttribute('aria-pressed', 'false');
-  }
-  elm.addEventListener('pointerdown', on);
-  elm.addEventListener('pointerup', off);
-  elm.addEventListener('pointercancel', off);
-  elm.addEventListener('lostpointercapture', off);
-  elm.addEventListener('contextmenu', function(e){ e.preventDefault(); });
-  // A tapped direction button must not keep focus, or a later Space/Enter
-  // press (= A) would "click" the direction button again.
-  elm.addEventListener('click', function(e){ e.preventDefault(); if (elm.blur) elm.blur(); });
+var stickZone = el('stickZone'), stickBase = el('stickBase'), stickKnob = el('stickKnob');
+var stickPointer = null, stickCX = 0, stickCY = 0;
+var STICK_R = 42;    // how far the knob may travel from the base centre
+var STICK_DEAD = 13; // centre dead zone: a resting thumb doesn't drift
+function setTouchDir(code){
+  touchKeys['ArrowLeft']  = code === 'ArrowLeft';
+  touchKeys['ArrowRight'] = code === 'ArrowRight';
+  touchKeys['ArrowUp']    = code === 'ArrowUp';
+  touchKeys['ArrowDown']  = code === 'ArrowDown';
 }
-var touchBtns = document.querySelectorAll('[data-key]');
-for (var ti = 0; ti < touchBtns.length; ti++) bindHold(touchBtns[ti], touchBtns[ti].getAttribute('data-key'));
+function stickPoint(e){
+  var r = stickZone.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top, w: r.width, h: r.height };
+}
+function placeBase(cx, cy){
+  var half = stickBase.offsetWidth / 2;
+  var x = Math.max(half, Math.min(stickZone.clientWidth - half, cx));
+  var y = Math.max(half, Math.min(stickZone.clientHeight - half, cy));
+  stickBase.style.left = (x - half) + 'px';
+  stickBase.style.top = (y - half) + 'px';
+  stickBase.style.bottom = 'auto';
+  return { x: x, y: y };
+}
+function moveKnob(dx, dy){
+  stickKnob.style.transition = 'none';
+  stickKnob.style.transform = 'translate(calc(-50% + ' + dx + 'px), calc(-50% + ' + dy + 'px))';
+}
+function resetStick(){
+  stickPointer = null;
+  setTouchDir(null);
+  stickZone.classList.remove('active');
+  // The knob springs back to the centre of the base.
+  stickKnob.style.transition = 'transform .16s ease-out';
+  stickKnob.style.transform = 'translate(-50%,-50%)';
+}
+function stickDown(e){
+  if (stickPointer !== null) return;
+  e.preventDefault();
+  ensureAudio();
+  stickPointer = e.pointerId;
+  var p = stickPoint(e);
+  var c = placeBase(p.x, p.y);
+  stickCX = c.x; stickCY = c.y;
+  stickZone.classList.add('active');
+  moveKnob(0, 0);
+  setTouchDir(null);
+  if (stickZone.setPointerCapture) { try { stickZone.setPointerCapture(e.pointerId); } catch(err){} }
+}
+function stickMove(e){
+  if (stickPointer === null || e.pointerId !== stickPointer) return;
+  e.preventDefault();
+  var p = stickPoint(e);
+  var dx = p.x - stickCX, dy = p.y - stickCY;
+  var dist = Math.sqrt(dx * dx + dy * dy);
+  var kx = dx, ky = dy;
+  if (dist > STICK_R){ kx = dx / dist * STICK_R; ky = dy / dist * STICK_R; }
+  moveKnob(kx, ky);
+  if (dist < STICK_DEAD){ setTouchDir(null); return; }
+  // 4-way collapse: whichever axis is pushed furthest wins, outright.
+  if (Math.abs(dx) > Math.abs(dy)) setTouchDir(dx > 0 ? 'ArrowRight' : 'ArrowLeft');
+  else setTouchDir(dy > 0 ? 'ArrowDown' : 'ArrowUp');
+}
+function stickUp(e){
+  if (e && e.pointerId !== undefined && stickPointer !== null && e.pointerId !== stickPointer) return;
+  if (stickPointer === null) return;
+  resetStick();
+}
+stickZone.addEventListener('pointerdown', stickDown);
+stickZone.addEventListener('pointermove', stickMove);
+stickZone.addEventListener('pointerup', stickUp);
+stickZone.addEventListener('pointercancel', stickUp);
+stickZone.addEventListener('lostpointercapture', stickUp);
+stickZone.addEventListener('contextmenu', function(e){ e.preventDefault(); });
 var aBtn = el('aBtn'), bBtn = el('bBtn');
 aBtn.addEventListener('pointerdown', function(e){ e.preventDefault(); aBtn.classList.add('active'); pressA(); });
 aBtn.addEventListener('pointerup', function(){ aBtn.classList.remove('active'); });
